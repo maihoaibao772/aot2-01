@@ -62,6 +62,10 @@ on:
         description: "Mở rộng địa chỉ ảo >5GB (Extended Virtual Addressing cho game nặng như FC27)"
         type: boolean
         default: false
+      skip_glslc_capture:
+        description: "Bỏ qua GLSLC capture trên máy ảo CI (khắc phục lỗi no Metal 4 cho A.O.T. 2)"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -220,6 +224,7 @@ jobs:
           ENABLE_60FPS: ${{ inputs.enable_60fps }}
           ENABLE_RAM: ${{ inputs.enable_ram_unlock }}
           ENABLE_EXT_VA: ${{ inputs.enable_ext_va }}
+          SKIP_GLSLC: ${{ inputs.skip_glslc_capture }}
           GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
           CREDIT_TEXT: ${{ inputs.credit_text }}
           CREDIT_URL: ${{ inputs.credit_url }}
@@ -353,6 +358,28 @@ jobs:
                   open(ss_path, "w", encoding="utf-8").write(ss)
                   print("[PATCH] Patched shader_split.py with io_shader_tocs fallback (6bc30f0)")
           PY
+
+          # 2c. Bỏ qua bước GLSLC capture trên máy ảo CI (không có Metal 4 thật, dùng shader offline trong main/RomFS)
+          if [ "${SKIP_GLSLC:-false}" = "true" ] && [ -f "src/scripts/build_ipa_from_nsp.py" ]; then
+            python3 - <<'PY'
+          import re
+          p = "src/scripts/build_ipa_from_nsp.py"
+          code = open(p, encoding="utf-8").read()
+          if "miao_skip_glslc_capture" not in code:
+              new_code, n = re.subn(
+                  r"^(def\s+capture_glslc\s*\([^)]*\)\s*:\s*\n)",
+                  r'\1    print("[MIAO] miao_skip_glslc_capture: Bỏ qua GLSLC capture trên máy ảo CI, tiếp tục với shader offline.")\n    return set()\n',
+                  code,
+                  count=1,
+                  flags=re.M,
+              )
+              if n:
+                  open(p, "w", encoding="utf-8").write(new_code)
+                  print("[PATCH] Patched build_ipa_from_nsp.py to skip GLSLC capture on CI VM")
+              else:
+                  print("[PATCH WARN] capture_glslc() not found in build_ipa_from_nsp.py")
+          PY
+          fi
 
           # 3. Mở khóa 60 FPS nếu game có profile sẵn
           if [ "$ENABLE_60FPS" = "true" ] && [ -n "$TITLE_ID" ] && [ -f "src/dm/games/$TITLE_ID/game.tsv" ]; then
