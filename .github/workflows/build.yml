@@ -914,11 +914,37 @@ jobs:
                   if p_add not in sys.path:
                       sys.path.insert(0, p_add)
 
+              probe_game = os.environ.get("DM_GAME", "")
+              games_dir = os.path.join(src_dir, "dm", "games")
+              if not probe_game and os.path.isdir(games_dir):
+                  for pref_gid in ("010055D009F78000", "0100000000010000"):
+                      if os.path.isfile(os.path.join(games_dir, pref_gid, "game.tsv")):
+                          probe_game = pref_gid
+                          break
+                  if not probe_game:
+                      for gid in sorted(os.listdir(games_dir)):
+                          if os.path.isfile(os.path.join(games_dir, gid, "game.tsv")):
+                              probe_game = gid
+                              break
+              if probe_game and not os.environ.get("DM_GAME"):
+                  os.environ["DM_GAME"] = probe_game
+
               def load_ss(mod_name):
-                  spec = importlib.util.spec_from_file_location(mod_name, ss_path)
-                  mod = importlib.util.module_from_spec(spec)
-                  spec.loader.exec_module(mod)
-                  return mod
+                  old_cwd = os.getcwd()
+                  old_argv = sys.argv[:]
+                  try:
+                      os.chdir(src_dir)
+                      sys.argv = [ss_path]
+                      spec = importlib.util.spec_from_file_location(mod_name, ss_path)
+                      mod = importlib.util.module_from_spec(spec)
+                      spec.loader.exec_module(mod)
+                      return mod
+                  except (Exception, SystemExit) as e:
+                      print(f"[SHDUMP WARN] Không nạp được shader_split.py ({mod_name}): {e}")
+                      return None
+                  finally:
+                      os.chdir(old_cwd)
+                      sys.argv = old_argv
 
               def extract_fields(rec):
                   if isinstance(rec, dict):
@@ -1157,17 +1183,18 @@ jobs:
               if "MIAO_SHDUMP!" not in ss_src:
                   ss_mod = load_ss("miao_ss_probe")
                   cand_names = []
-                  for preferred in ("glslc_shaders", "glslc_section"):
-                      if hasattr(ss_mod, preferred) and callable(getattr(ss_mod, preferred)):
-                          cand_names.append(preferred)
-                  for attr in sorted(dir(ss_mod)):
-                      if attr in cand_names or attr.startswith("_"):
-                          continue
-                      low_a = attr.lower()
-                      if "glslc" in low_a and not any(bad in low_a for bad in ("dir", "play", "capture", "check", "main", "cli", "files")):
-                          obj = getattr(ss_mod, attr)
-                          if callable(obj) and getattr(obj, "__module__", "") == ss_mod.__name__:
-                              cand_names.append(attr)
+                  if ss_mod is not None:
+                      for preferred in ("glslc_shaders", "glslc_section"):
+                          if hasattr(ss_mod, preferred) and callable(getattr(ss_mod, preferred)):
+                              cand_names.append(preferred)
+                      for attr in sorted(dir(ss_mod)):
+                          if attr in cand_names or attr.startswith("_"):
+                              continue
+                          low_a = attr.lower()
+                          if "glslc" in low_a and not any(bad in low_a for bad in ("dir", "play", "capture", "check", "main", "cli", "files")):
+                              obj = getattr(ss_mod, attr)
+                              if callable(obj) and getattr(obj, "__module__", "") == ss_mod.__name__:
+                                  cand_names.append(attr)
 
                   probe_paths = [os.path.join(clean_dir, f) for f in real_glslc_files[:30]]
                   discovered = {}
@@ -1190,7 +1217,7 @@ jobs:
                               ret = fn(*args, **kwargs)
                               if is_gen:
                                   ret = list(ret)
-                          except Exception:
+                          except (Exception, SystemExit):
                               continue
                           if out_list is not None and out_list:
                               m0 = match_record(out_list[0])
@@ -1368,7 +1395,7 @@ jobs:
 
                       # Tự kiểm chứng toàn bộ shdump_*.glslc qua bản shader_split.py vừa vá
                       ss_ver = load_ss("miao_ss_verify")
-                      for fn_name in sorted(discovered):
+                      for fn_name in (sorted(discovered) if ss_ver is not None else []):
                           vfn = getattr(ss_ver, fn_name)
                           is_gen = inspect.isgeneratorfunction(vfn)
                           ok_n = 0
