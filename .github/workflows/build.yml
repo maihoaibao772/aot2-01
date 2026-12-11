@@ -378,7 +378,7 @@ jobs:
                       r'            _dst.mkdir(parents=True, exist_ok=True)\n'
                       r'            for _fn in _miao_files:\n'
                       r'                _shutil.copy2(_os.path.join(_miao_src, _fn), _dst / _fn)\n'
-                      r'        print(f"[MIAO] miao_skip_glslc_capture: Đã nạp {len(_miao_files)} file .glslc từ glslc_play vào glslc_capture.")\n'
+                      r'        print(f"[MIAO] miao_skip_glslc_capture: Đã nạp {len(_miao_files)} file .glslc từ repo vào glslc_capture.")\n'
                       r'    else:\n'
                       r'        print("[MIAO] miao_skip_glslc_capture: Bỏ qua GLSLC capture trên máy ảo CI, tiếp tục với shader offline.")\n'
                       r'    return None\n'
@@ -745,42 +745,115 @@ jobs:
             (cd "$ROOT/src" && python3 dm/gfx/tools/dmsh_chain.py --update-lock) || true
           fi
 
-          ENT_ENV=""
-          if [ -f "$ROOT/entitlements.plist" ]; then ENT_ENV="DM_ENTITLEMENTS=$ROOT/entitlements.plist"; fi
+          EXTRA_ENV=()
+          if [ -f "$ROOT/entitlements.plist" ]; then EXTRA_ENV+=("DM_ENTITLEMENTS=$ROOT/entitlements.plist"); fi
           ROMFS_ARGS="--romfs separate"
           if [ "$PACK_MODE" = "bundle" ]; then ROMFS_ARGS=""; fi
-
-          # Tự động nạp các file .glslc hứng sẵn trên iOS từ thư mục glslc_play/ trong repo (hỗ trợ cả file rời hoặc file nén .zip/.7z/.rar)
-          GLSLC_ENV=""
-          if [ -d "$ROOT/glslc_play" ]; then
-            rm -rf "$ROOT/glslc_clean" "$ROOT/glslc_tmp"
-            mkdir -p "$ROOT/glslc_clean" "$ROOT/glslc_tmp"
-            while IFS= read -r -d '' arc; do
-              lower="$(echo "$arc" | tr '[:upper:]' '[:lower:]')"
-              if [[ "$lower" == *.rar ]] && command -v unar >/dev/null 2>&1; then
-                unar -f -q -o "$ROOT/glslc_tmp" "$arc" || true
-              else
-                7z x -y "$arc" -o"$ROOT/glslc_tmp" >/dev/null || unar -f -q -o "$ROOT/glslc_tmp" "$arc" || true
-              fi
-            done < <(find "$ROOT/glslc_play" -maxdepth 3 -type f \( -iname "*.zip" -o -iname "*.rar" -o -iname "*.7z" \) ! -name "._*" -print0)
-            while IFS= read -r -d '' gf; do
-              cp -f "$gf" "$ROOT/glslc_clean/$(basename "$gf")"
-            done < <(find "$ROOT/glslc_play" "$ROOT/glslc_tmp" -type f -iname "*.glslc" ! -name "._*" -print0)
-            rm -rf "$ROOT/glslc_tmp"
-            GLSLC_COUNT="$(find "$ROOT/glslc_clean" -maxdepth 1 -type f -iname "*.glslc" ! -name "._*" | wc -l | tr -d ' ')"
-            if [ "$GLSLC_COUNT" -gt 0 ]; then
-              GLSLC_ENV="MIAO_GLSLC_DIR=$ROOT/glslc_clean"
-              echo "[GLSLC] Tìm thấy $GLSLC_COUNT file .glslc hợp lệ trong glslc_play/ -> sẽ nạp thẳng vào bước tách shader."
-            fi
-          fi
 
           HELP_OUT="$(cd "$ROOT/src" && python3 scripts/build_ipa_from_nsp.py --help 2>&1 || true)"
           KEEP_EXT_ARG=""; echo "$HELP_OUT" | grep -q -- "--keep-extracted" && KEEP_EXT_ARG="--keep-extracted"
 
+          # Tự động quét & nạp các file .glslc hứng sẵn trên iOS từ toàn bộ repo (gốc repo, .github/, glslc_play/, cả file rời lẫn .zip/.7z/.rar)
+          python3 - <<'PY'
+          import os, shutil, subprocess, zipfile
+
+          root = os.environ["ROOT"]
+          clean_dir = os.path.join(root, "glslc_clean")
+          tmp_dir = os.path.join(root, "glslc_tmp")
+          shutil.rmtree(clean_dir, ignore_errors=True)
+          shutil.rmtree(tmp_dir, ignore_errors=True)
+          os.makedirs(clean_dir, exist_ok=True)
+          os.makedirs(tmp_dir, exist_ok=True)
+
+          skip_dirs = {
+              "src", "game_files", "keys_dir", "vh_raw", "vh_stage",
+              "out_ipa", "tmp_ipa", ".git", ".venv", "glslc_clean",
+              "glslc_tmp", "__MACOSX",
+          }
+          sources = set()
+
+          def is_valid_glslc(rel_path):
+              parts = rel_path.replace("\\", "/").split("/")
+              if any(p == "__MACOSX" for p in parts):
+                  return False
+              base = parts[-1]
+              return base.lower().endswith(".glslc") and not base.startswith("._")
+
+          for dp, dns, fns in os.walk(root):
+              rel_dp = os.path.relpath(dp, root)
+              depth = 0 if rel_dp == "." else len(rel_dp.split(os.sep))
+              dns[:] = [d for d in dns if d not in skip_dirs and depth < 4]
+              for fn in sorted(fns):
+                  if fn.startswith("._"):
+                      continue
+                  full = os.path.join(dp, fn)
+                  rel = os.path.relpath(full, root)
+                  low = fn.lower()
+                  if low.endswith(".glslc") and os.path.getsize(full) > 0:
+                      shutil.copy2(full, os.path.join(clean_dir, fn))
+                      sources.add(os.path.dirname(rel) or ".")
+                  elif low.endswith(".zip"):
+                      try:
+                          with zipfile.ZipFile(full, "r") as zf:
+                              found_in_zip = False
+                              for info in zf.infolist():
+                                  if info.is_dir() or info.file_size <= 0:
+                                      continue
+                                  if is_valid_glslc(info.filename):
+                                      base = os.path.basename(info.filename)
+                                      with zf.open(info, "r") as src_f, open(os.path.join(clean_dir, base), "wb") as dst_f:
+                                          shutil.copyfileobj(src_f, dst_f)
+                                      found_in_zip = True
+                              if found_in_zip:
+                                  sources.add(rel)
+                      except Exception as e:
+                          print(f"[GLSLC WARN] Không đọc được zip {rel}: {e}")
+                  elif low.endswith((".7z", ".rar")):
+                      sub_tmp = os.path.join(tmp_dir, f"arc_{abs(hash(rel))}")
+                      os.makedirs(sub_tmp, exist_ok=True)
+                      if low.endswith(".rar") and shutil.which("unar"):
+                          subprocess.run(["unar", "-f", "-q", "-o", sub_tmp, full], check=False)
+                      else:
+                          r = subprocess.run(["7z", "x", "-y", full, f"-o{sub_tmp}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                          if r.returncode != 0 and shutil.which("unar"):
+                              subprocess.run(["unar", "-f", "-q", "-o", sub_tmp, full], check=False)
+                      found_in_arc = False
+                      for adp, _, afns in os.walk(sub_tmp):
+                          for afn in sorted(afns):
+                              afull = os.path.join(adp, afn)
+                              arel = os.path.relpath(afull, sub_tmp)
+                              if is_valid_glslc(arel) and os.path.getsize(afull) > 0:
+                                  shutil.copy2(afull, os.path.join(clean_dir, afn))
+                                  found_in_arc = True
+                      if found_in_arc:
+                          sources.add(rel)
+
+          shutil.rmtree(tmp_dir, ignore_errors=True)
+          valid_files = sorted(f for f in os.listdir(clean_dir) if f.lower().endswith(".glslc") and not f.startswith("._"))
+          if valid_files:
+              print(f"[GLSLC] Tìm thấy {len(valid_files)} file .glslc hợp lệ (nguồn: {', '.join(sorted(sources))}) -> sẽ nạp thẳng vào bước tách shader.")
+          else:
+              root_entries = sorted(e for e in os.listdir(root) if e not in skip_dirs)
+              print(f"[GLSLC] Không thấy file .glslc nào trong repo (gốc repo hiện có: {', '.join(root_entries) or 'trống'}).")
+          PY
+
+          GLSLC_PLAY_ARGS=()
+          GLSLC_COUNT="$(find "$ROOT/glslc_clean" -maxdepth 1 -type f -iname "*.glslc" ! -name "._*" 2>/dev/null | wc -l | tr -d ' ')"
+          if [ "${GLSLC_COUNT:-0}" -gt 0 ]; then
+            EXTRA_ENV+=("MIAO_GLSLC_DIR=$ROOT/glslc_clean" "DM_GLSLC_CAPTURE=$ROOT/glslc_clean")
+            if echo "$HELP_OUT" | grep -q -- "--glslc-play"; then
+              GLSLC_PLAY_ARGS=(--glslc-play "$ROOT/glslc_clean")
+              echo "[GLSLC] Kích hoạt đủ 3 đường nạp: --glslc-play + DM_GLSLC_CAPTURE + capture_glslc ($GLSLC_COUNT file .glslc)."
+            else
+              echo "[GLSLC] Kích hoạt nạp qua DM_GLSLC_CAPTURE + capture_glslc ($GLSLC_COUNT file .glslc)."
+            fi
+          fi
+
           python3 /tmp/miao_live.py "build" "Biên dịch & Đóng gói IPA" 75 "" "" "Đang dịch shader & tạo file .ipa..." || true
           run_nx_build() {
-            (cd "$ROOT/src" && env $ENT_ENV $GLSLC_ENV python3 scripts/build_ipa_from_nsp.py "$ROOT/game_files" \
-              -k "$PROD_KEYS" --allow-other-metal $KEEP_EXT_ARG $ROMFS_ARGS -o "$ROOT/out_ipa/$IPA_NAME")
+            (cd "$ROOT/src" && env ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"} python3 scripts/build_ipa_from_nsp.py "$ROOT/game_files" \
+              -k "$PROD_KEYS" --allow-other-metal $KEEP_EXT_ARG $ROMFS_ARGS \
+              ${GLSLC_PLAY_ARGS[@]+"${GLSLC_PLAY_ARGS[@]}"} -o "$ROOT/out_ipa/$IPA_NAME")
           }
 
           run_nx_build
@@ -956,13 +1029,36 @@ jobs:
             run_nx_build
           fi
 
+          # Kiểm chứng số lượng shader thực tế đã đóng gói vào IPA (đối chiếu GLSLC runtime)
+          python3 - <<'PY'
+          import os, zipfile
+
+          root = os.environ["ROOT"]
+          ipa_path = os.path.join(root, "out_ipa", os.environ["IPA_NAME"])
+          clean_dir = os.path.join(root, "glslc_clean")
+          n_glslc = len([f for f in os.listdir(clean_dir) if f.lower().endswith(".glslc") and not f.startswith("._")]) if os.path.isdir(clean_dir) else 0
+          if os.path.isfile(ipa_path):
+              try:
+                  with zipfile.ZipFile(ipa_path, "r") as zf:
+                      sm = next((n for n in zf.namelist() if n.endswith("/dm/shader_map.tsv")), None)
+                      if sm:
+                          lines = zf.read(sm).decode("utf-8", errors="replace").splitlines()
+                          rows = [ln for ln in lines if ln.strip() and not ln.startswith("#") and not ln.startswith(("package\t", "key\t", "shader\t"))]
+                          glslc_rows = sum(1 for ln in rows if "glslc" in ln.lower() or "runtime" in ln.lower())
+                          print(f"[GLSLC CHECK] IPA shader_map.tsv: {len(rows)} shader entries (dòng glslc/runtime: {glslc_rows}; đã nạp từ repo: {n_glslc} file .glslc)")
+                      else:
+                          print(f"[GLSLC CHECK] Không thấy dm/shader_map.tsv trong IPA (đã nạp từ repo: {n_glslc} file .glslc)")
+              except Exception as e:
+                  print(f"[GLSLC CHECK] Lỗi kiểm tra IPA: {e}")
+          PY
+
           if [ "$PACK_MODE" = "separate_both" ]; then
             ROMFS_IMG="$(find "$ROOT/game_files" "$ROOT/src" -maxdepth 6 -type f -iname "RomFS.img" | head -n 1)"
             if [ -n "$ROMFS_IMG" ]; then mv -f "$ROMFS_IMG" "$ROOT/out_ipa/romfs.img"; fi
           fi
 
           # Giải phóng toàn bộ thư mục tạm & DerivedData trước khi giải nén/nén lại IPA gắn credit
-          rm -rf "$ROOT/game_files" "$ROOT/vh_raw" "$ROOT/vh_stage" ~/Library/Developer/Xcode/DerivedData
+          rm -rf "$ROOT/game_files" "$ROOT/vh_raw" "$ROOT/vh_stage" "$ROOT/glslc_clean" ~/Library/Developer/Xcode/DerivedData
           df -h /
 
           mkdir -p "$ROOT/tmp_ipa"
