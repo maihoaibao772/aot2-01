@@ -1387,8 +1387,13 @@ jobs:
                       _ext.append(_end if _ex == "__total_len__" else _ex)
               return (_rec, _ext)
           """
-                      helper_code = "\n\n" + helper_code.strip("\n") + "\n"
-                      patched_src = "".join(lines) + helper_code
+                      helper_code = "\n" + helper_code.strip("\n") + "\n\n"
+                      first_def_line = min(
+                          (n.lineno - 1 for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in discovered),
+                          default=0,
+                      )
+                      lines.insert(first_def_line, helper_code)
+                      patched_src = "".join(lines)
                       ast.parse(patched_src)
                       open(ss_path, "w", encoding="utf-8").write(patched_src)
                       print(f"[SHDUMP PATCH] Đã vá shader_split.py ({', '.join(sorted(discovered))}).")
@@ -1653,7 +1658,7 @@ jobs:
                   print(f"[GLSLC CHECK] Lỗi kiểm tra IPA: {e}")
 
           # In nhanh vài dòng cuối của shader_split.log (nếu có) trước khi dọn thư mục tạm
-          for logp in sorted(glob.glob(os.path.join(root, "game_files", "*_build", "*shader*split*.log")) + glob.glob(os.path.join(root, "game_files", "*_build", "dm", "*shader*.log")))[:2]:
+          for logp in sorted(glob.glob(os.path.join(root, "game_files", "*_build", "logs", "*shader*.log")) + glob.glob(os.path.join(root, "game_files", "*_build", "*shader*split*.log")))[:2]:
               try:
                   tail = open(logp, encoding="utf-8", errors="replace").read().splitlines()[-12:]
                   print(f"[SHADER LOG] {os.path.basename(logp)} (tail {len(tail)} dòng):")
