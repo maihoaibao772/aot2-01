@@ -741,10 +741,6 @@ jobs:
           test -n "$PROD_KEYS"
           export PROD_KEYS
 
-          if [ -f "$ROOT/src/dm/gfx/tools/dmsh_chain.py" ]; then
-            (cd "$ROOT/src" && python3 dm/gfx/tools/dmsh_chain.py --update-lock) || true
-          fi
-
           EXTRA_ENV=()
           if [ -f "$ROOT/entitlements.plist" ]; then EXTRA_ENV+=("DM_ENTITLEMENTS=$ROOT/entitlements.plist"); fi
           ROMFS_ARGS="--romfs separate"
@@ -753,31 +749,63 @@ jobs:
           HELP_OUT="$(cd "$ROOT/src" && python3 scripts/build_ipa_from_nsp.py --help 2>&1 || true)"
           KEEP_EXT_ARG=""; echo "$HELP_OUT" | grep -q -- "--keep-extracted" && KEEP_EXT_ARG="--keep-extracted"
 
-          # Tự động quét & nạp các file .glslc hứng sẵn trên iOS từ toàn bộ repo (gốc repo, .github/, glslc_play/, cả file rời lẫn .zip/.7z/.rar)
+          # Tự động quét & nạp các file .glslc và shdump (.ctl + .code) hứng sẵn trên iOS từ toàn bộ repo (file rời lẫn .zip/.7z/.rar)
           python3 - <<'PY'
-          import os, shutil, subprocess, zipfile
+          import ast, hashlib, importlib.util, inspect, os, re, shutil, struct, subprocess, sys, zipfile
 
           root = os.environ["ROOT"]
           clean_dir = os.path.join(root, "glslc_clean")
+          shdump_dir = os.path.join(root, "shdump_clean")
           tmp_dir = os.path.join(root, "glslc_tmp")
+          keys_file = os.path.join(root, "shdump_keys.txt")
           shutil.rmtree(clean_dir, ignore_errors=True)
+          shutil.rmtree(shdump_dir, ignore_errors=True)
           shutil.rmtree(tmp_dir, ignore_errors=True)
+          if os.path.exists(keys_file):
+              os.remove(keys_file)
           os.makedirs(clean_dir, exist_ok=True)
+          os.makedirs(shdump_dir, exist_ok=True)
           os.makedirs(tmp_dir, exist_ok=True)
 
           skip_dirs = {
               "src", "game_files", "keys_dir", "vh_raw", "vh_stage",
               "out_ipa", "tmp_ipa", ".git", ".venv", "glslc_clean",
-              "glslc_tmp", "__MACOSX",
+              "shdump_clean", "glslc_tmp", "__MACOSX",
           }
-          sources = set()
+          glslc_sources = set()
+          shdump_sources = set()
+          shdump_ctls = {}
+          shdump_codes = {}
 
-          def is_valid_glslc(rel_path):
+          def classify_rel(rel_path):
               parts = rel_path.replace("\\", "/").split("/")
               if any(p == "__MACOSX" for p in parts):
-                  return False
+                  return None, None
               base = parts[-1]
-              return base.lower().endswith(".glslc") and not base.startswith("._")
+              if not base or base.startswith("._"):
+                  return None, None
+              low = base.lower()
+              if low.endswith(".glslc"):
+                  return "glslc", base
+              if low.endswith(".ctl"):
+                  return "ctl", base[:-4].lower()
+              if low.endswith(".code"):
+                  return "code", base[:-5].lower()
+              return None, None
+
+          def ingest_bytes(kind, name, data, src_label):
+              if not data:
+                  return
+              if kind == "glslc":
+                  with open(os.path.join(clean_dir, name), "wb") as f:
+                      f.write(data)
+                  glslc_sources.add(src_label)
+              elif kind == "ctl":
+                  shdump_ctls[name] = data
+                  shdump_sources.add(src_label)
+              elif kind == "code":
+                  shdump_codes[name] = data
+                  shdump_sources.add(src_label)
 
           for dp, dns, fns in os.walk(root):
               rel_dp = os.path.relpath(dp, root)
@@ -789,23 +817,19 @@ jobs:
                   full = os.path.join(dp, fn)
                   rel = os.path.relpath(full, root)
                   low = fn.lower()
-                  if low.endswith(".glslc") and os.path.getsize(full) > 0:
-                      shutil.copy2(full, os.path.join(clean_dir, fn))
-                      sources.add(os.path.dirname(rel) or ".")
+                  kind, name = classify_rel(rel)
+                  if kind and os.path.getsize(full) > 0:
+                      with open(full, "rb") as f:
+                          ingest_bytes(kind, name, f.read(), os.path.dirname(rel) or ".")
                   elif low.endswith(".zip"):
                       try:
                           with zipfile.ZipFile(full, "r") as zf:
-                              found_in_zip = False
                               for info in zf.infolist():
                                   if info.is_dir() or info.file_size <= 0:
                                       continue
-                                  if is_valid_glslc(info.filename):
-                                      base = os.path.basename(info.filename)
-                                      with zf.open(info, "r") as src_f, open(os.path.join(clean_dir, base), "wb") as dst_f:
-                                          shutil.copyfileobj(src_f, dst_f)
-                                      found_in_zip = True
-                              if found_in_zip:
-                                  sources.add(rel)
+                                  zk, zn = classify_rel(info.filename)
+                                  if zk:
+                                      ingest_bytes(zk, zn, zf.read(info), rel)
                       except Exception as e:
                           print(f"[GLSLC WARN] Không đọc được zip {rel}: {e}")
                   elif low.endswith((".7z", ".rar")):
@@ -817,25 +841,564 @@ jobs:
                           r = subprocess.run(["7z", "x", "-y", full, f"-o{sub_tmp}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
                           if r.returncode != 0 and shutil.which("unar"):
                               subprocess.run(["unar", "-f", "-q", "-o", sub_tmp, full], check=False)
-                      found_in_arc = False
                       for adp, _, afns in os.walk(sub_tmp):
                           for afn in sorted(afns):
                               afull = os.path.join(adp, afn)
                               arel = os.path.relpath(afull, sub_tmp)
-                              if is_valid_glslc(arel) and os.path.getsize(afull) > 0:
-                                  shutil.copy2(afull, os.path.join(clean_dir, afn))
-                                  found_in_arc = True
-                      if found_in_arc:
-                          sources.add(rel)
+                              ak, an = classify_rel(arel)
+                              if ak and os.path.getsize(afull) > 0:
+                                  with open(afull, "rb") as f:
+                                      ingest_bytes(ak, an, f.read(), rel)
 
           shutil.rmtree(tmp_dir, ignore_errors=True)
-          valid_files = sorted(f for f in os.listdir(clean_dir) if f.lower().endswith(".glslc") and not f.startswith("._"))
-          if valid_files:
-              print(f"[GLSLC] Tìm thấy {len(valid_files)} file .glslc hợp lệ (nguồn: {', '.join(sorted(sources))}) -> sẽ nạp thẳng vào bước tách shader.")
-          else:
+          real_glslc_files = sorted(f for f in os.listdir(clean_dir) if f.lower().endswith(".glslc") and not f.startswith("._"))
+
+          # Kiểm tra & đóng gói các cặp shdump (.ctl + .code) hợp lệ thành shdump_<key>.glslc
+          SHDUMP_MAGIC = b"\x91\x68\x86\x19MIAO_SHDUMP!"
+          valid_shdump = []
+          orphan_ctls = sorted(set(shdump_ctls) - set(shdump_codes))
+          orphan_codes = sorted(set(shdump_codes) - set(shdump_ctls))
+          if orphan_ctls or orphan_codes:
+              print(f"[SHDUMP WARN] File lẻ thiếu cặp: {len(orphan_ctls)} .ctl thiếu .code, {len(orphan_codes)} .code thiếu .ctl.")
+
+          sph_to_stage = {1: 0, 5: 1, 2: 2, 3: 3, 4: 4}
+          for stem in sorted(set(shdump_ctls) & set(shdump_codes)):
+              ctl = shdump_ctls[stem]
+              code = shdump_codes[stem]
+              if len(ctl) < 0x760 or struct.unpack_from("<I", ctl, 0)[0] != 0x98761234:
+                  print(f"[SHDUMP WARN] Bỏ qua {stem}: .ctl sai magic hoặc quá ngắn ({len(ctl)} B).")
+                  continue
+              if len(code) < 0x40:
+                  print(f"[SHDUMP WARN] Bỏ qua {stem}: .code quá ngắn ({len(code)} B).")
+                  continue
+              stage_ctl = struct.unpack_from("<I", ctl, 0x714)[0] if len(ctl) >= 0x718 else 0
+              if stage_ctl > 5 and len(ctl) >= 0x70c:
+                  sph_off = struct.unpack_from("<I", ctl, 0x708)[0]
+                  if sph_off + 4 <= len(code):
+                      sph_type = (struct.unpack_from("<I", code, sph_off)[0] >> 10) & 0xF
+                      stage_ctl = sph_to_stage.get(sph_type, 0)
+              key = hashlib.sha256(ctl[:0x880] + code).hexdigest()[:16]
+              if re.fullmatch(r"[0-9a-f]{16}", stem) and key != stem:
+                  print(f"[SHDUMP WARN] Hash lệch tên file cho {stem}: sha256={key} (vẫn dùng {key}).")
+              with open(os.path.join(shdump_dir, f"{key}.ctl"), "wb") as f:
+                  f.write(ctl)
+              with open(os.path.join(shdump_dir, f"{key}.code"), "wb") as f:
+                  f.write(code)
+              packed = SHDUMP_MAGIC + struct.pack("<III", len(ctl), len(code), stage_ctl) + ctl + code
+              out_name = f"shdump_{key}.glslc"
+              with open(os.path.join(clean_dir, out_name), "wb") as f:
+                  f.write(packed)
+              valid_shdump.append((key, stage_ctl, out_name, ctl, code))
+
+          if valid_shdump:
+              vs_n = sum(1 for _, st, _, _, _ in valid_shdump if st == 0)
+              ps_n = sum(1 for _, st, _, _, _ in valid_shdump if st == 1)
+              other_n = len(valid_shdump) - vs_n - ps_n
+              with open(keys_file, "w", encoding="utf-8") as f:
+                  f.write("\n".join(k for k, _, _, _, _ in valid_shdump) + "\n")
+              print(f"[SHDUMP] Đã kiểm tra & đóng gói {len(valid_shdump)} cặp .ctl+.code (VS={vs_n}, PS={ps_n}, khác={other_n}; nguồn: {', '.join(sorted(shdump_sources))}).")
+
+          if real_glslc_files:
+              print(f"[GLSLC] Tìm thấy {len(real_glslc_files)} file .glslc thật (nguồn: {', '.join(sorted(glslc_sources))}).")
+          elif not valid_shdump:
               root_entries = sorted(e for e in os.listdir(root) if e not in skip_dirs)
-              print(f"[GLSLC] Không thấy file .glslc nào trong repo (gốc repo hiện có: {', '.join(root_entries) or 'trống'}).")
+              print(f"[GLSLC] Không thấy file .glslc hay shdump nào trong repo (gốc repo hiện có: {', '.join(root_entries) or 'trống'}).")
+
+          # Tự động nội soi & vá shader_split.py để đọc trực tiếp shdump_<key>.glslc theo đúng schema của bản NX2Apple hiện tại
+          ss_path = os.path.join(root, "src", "dm", "gfx", "tools", "shader_split.py")
+          if valid_shdump and os.path.isfile(ss_path):
+              ss_src = open(ss_path, encoding="utf-8").read()
+              ss_dir = os.path.dirname(ss_path)
+              src_dir = os.path.join(root, "src")
+              for p_add in (ss_dir, src_dir):
+                  if p_add not in sys.path:
+                      sys.path.insert(0, p_add)
+
+              def load_ss(mod_name):
+                  spec = importlib.util.spec_from_file_location(mod_name, ss_path)
+                  mod = importlib.util.module_from_spec(spec)
+                  spec.loader.exec_module(mod)
+                  return mod
+
+              def extract_fields(rec):
+                  if isinstance(rec, dict):
+                      return "dict", None, list(rec.items())
+                  if isinstance(rec, tuple) and hasattr(type(rec), "_fields"):
+                      return "namedtuple", type(rec).__name__, list(enumerate(rec))
+                  if isinstance(rec, tuple):
+                      return "tuple", None, list(enumerate(rec))
+                  if isinstance(rec, list):
+                      return "list", None, list(enumerate(rec))
+                  if hasattr(rec, "__dict__") and vars(rec):
+                      return "obj", type(rec).__name__, list(vars(rec).items())
+                  return None, None, []
+
+              def is_ctl_bytes(v):
+                  return isinstance(v, (bytes, bytearray, memoryview)) and len(v) >= 0x760 and bytes(v[:4]) == b"\x34\x12\x76\x98"
+
+              def is_code_bytes(v, ctl_b):
+                  if not isinstance(v, (bytes, bytearray, memoryview)) or len(v) < 0x40:
+                      return False
+                  b = bytes(v)
+                  if b[:4] == b"\x78\x56\x34\x12":
+                      return True
+                  if len(ctl_b) >= 0x70c:
+                      csz = struct.unpack_from("<I", ctl_b, 0x704)[0]
+                      soff = struct.unpack_from("<I", ctl_b, 0x708)[0]
+                      if len(b) in (csz, csz - soff) and len(b) >= 0x40:
+                          return True
+                  return False
+
+              def match_record(rec):
+                  kind, cls_name, fields = extract_fields(rec)
+                  if not kind:
+                      return None
+                  ctl_f = None
+                  for k, v in fields:
+                      if is_ctl_bytes(v):
+                          ctl_f = k
+                          break
+                  if ctl_f is None:
+                      return None
+                  fmap = dict(fields)
+                  ctl_b = bytes(fmap[ctl_f])
+                  code_f = None
+                  for k, v in fields:
+                      if k != ctl_f and is_code_bytes(v, ctl_b):
+                          code_f = k
+                          break
+                  if code_f is None:
+                      return None
+                  return kind, cls_name, fields, ctl_f, code_f
+
+              def build_call(fn, raw, label_val):
+                  sig = inspect.signature(fn)
+                  params = list(sig.parameters.values())
+                  if not params:
+                      return None
+                  first_name = params[0].name.lower()
+                  if first_name in ("path", "p", "fn", "fname", "file", "dir", "folder", "root", "dirs"):
+                      return None
+                  args = [raw]
+                  kwargs = {}
+                  meta = {"data_param": params[0].name, "off_param": None, "label_param": None, "out_param": None}
+                  out_list = None
+                  for p in params[1:]:
+                      if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+                          continue
+                      ln = p.name.lower()
+                      has_def = p.default is not inspect.Parameter.empty
+                      if ln in ("off", "offset", "pos", "start"):
+                          meta["off_param"] = p.name
+                          if not has_def:
+                              args.append(0) if p.kind == inspect.Parameter.POSITIONAL_ONLY else kwargs.__setitem__(p.name, 0)
+                      elif ln in ("label", "name", "src", "tag"):
+                          meta["label_param"] = p.name
+                          if p.kind == inspect.Parameter.POSITIONAL_ONLY:
+                              args.append(label_val)
+                          else:
+                              kwargs[p.name] = label_val
+                      elif ln in ("out", "res", "items", "shaders", "dst"):
+                          meta["out_param"] = p.name
+                          out_list = []
+                          if p.kind == inspect.Parameter.POSITIONAL_ONLY:
+                              args.append(out_list)
+                          else:
+                              kwargs[p.name] = out_list
+                      elif ln in ("need", "strict", "verbose"):
+                          if not has_def:
+                              args.append(False) if p.kind == inspect.Parameter.POSITIONAL_ONLY else kwargs.__setitem__(p.name, False)
+                      elif not has_def:
+                          return None
+                  return args, kwargs, out_list, meta
+
+              def infer_spec_from_samples(samples, ret_mode, meta, extra_ret):
+                  first_rec, kind, cls_name, fields, ctl_f, code_f, _ = samples[0]
+                  all_keys = [k for k, _ in fields]
+                  code_modes = set()
+                  stage_vals_by_ctl = {}
+                  key_modes = {}
+                  label_info = {}
+                  len_fields = {}
+
+                  for rec, _, _, flds, _, _, plabel in samples:
+                      fm = dict(flds)
+                      ctl_b = bytes(fm[ctl_f])
+                      code_b = bytes(fm[code_f])
+                      stg_ctl = struct.unpack_from("<I", ctl_b, 0x714)[0] if len(ctl_b) >= 0x718 else 0
+                      if code_b[:4] == b"\x78\x56\x34\x12":
+                          code_modes.add("raw")
+                      elif len(ctl_b) >= 0x70c:
+                          csz = struct.unpack_from("<I", ctl_b, 0x704)[0]
+                          soff = struct.unpack_from("<I", ctl_b, 0x708)[0]
+                          code_modes.add("strip_sph_off" if len(code_b) == csz - soff else "raw")
+                      else:
+                          code_modes.add("raw")
+
+                      h16 = hashlib.sha256(ctl_b[:0x880] + code_b).hexdigest()[:16]
+                      h64 = hashlib.sha256(ctl_b[:0x880] + code_b).hexdigest()
+                      h8b = hashlib.sha256(ctl_b[:0x880] + code_b).digest()[:8]
+                      hc16 = hashlib.sha256(code_b).hexdigest()[:16]
+
+                      for k in all_keys:
+                          if k in (ctl_f, code_f):
+                              continue
+                          v = fm[k]
+                          if isinstance(v, str) and plabel in v:
+                              idx = v.find(plabel)
+                              label_info[k] = (v[:idx], v[idx + len(plabel):])
+                          elif isinstance(v, str) and v.lower() == h16:
+                              key_modes[k] = "sha256_ctl_code_hex16"
+                          elif isinstance(v, str) and v.lower() == h64:
+                              key_modes[k] = "sha256_ctl_code_hex64"
+                          elif isinstance(v, (bytes, bytearray)) and bytes(v) == h8b:
+                              key_modes[k] = "sha256_ctl_code_bytes8"
+                          elif isinstance(v, str) and v.lower() == hc16:
+                              key_modes[k] = "sha256_code_hex16"
+                          elif isinstance(v, int) and not isinstance(v, bool):
+                              if v == len(ctl_b):
+                                  len_fields.setdefault(k, set()).add("ctl_len")
+                              elif v == len(code_b):
+                                  len_fields.setdefault(k, set()).add("code_len")
+                              else:
+                                  len_fields.setdefault(k, set()).add("other")
+                          stage_vals_by_ctl.setdefault(k, {}).setdefault(stg_ctl, set()).add(v if isinstance(v, (int, str, bool, type(None))) else repr(v))
+
+                  code_mode = "strip_sph_off" if code_modes == {"strip_sph_off"} else "raw"
+                  stage_field = None
+                  stage_map = {}
+                  known_stage_pairs = [
+                      (0, 1), (1, 5),
+                      ("vs", "ps"), ("vs", "fs"), ("vert", "frag"),
+                      ("vertex", "fragment"), ("vertex", "pixel"),
+                      ("V", "P"), ("V", "F"), ("VS", "PS"), ("VS", "FS"),
+                      ("VERT", "FRAG"), ("VERTEX", "FRAGMENT"), ("VERTEX", "PIXEL"),
+                  ]
+                  for k in all_keys:
+                      if k in (ctl_f, code_f) or k in key_modes or k in label_info:
+                          continue
+                      if len_fields.get(k) in ({"ctl_len"}, {"code_len"}):
+                          continue
+                      by_st = stage_vals_by_ctl.get(k, {})
+                      if 0 in by_st and 1 in by_st and len(by_st[0]) == 1 and len(by_st[1]) == 1:
+                          v0, v1 = next(iter(by_st[0])), next(iter(by_st[1]))
+                          if v0 != v1:
+                              stage_field = k
+                              stage_map = {0: v0, 1: v1}
+                              break
+                  if stage_field is None:
+                      for k in all_keys:
+                          if k in (ctl_f, code_f) or k in key_modes or k in label_info:
+                              continue
+                          by_st = stage_vals_by_ctl.get(k, {})
+                          if len(by_st) == 1:
+                              only_st, vals = next(iter(by_st.items()))
+                              if len(vals) == 1:
+                                  vv = next(iter(vals))
+                                  for p0, p1 in known_stage_pairs:
+                                      if (only_st == 0 and vv == p0) or (only_st == 1 and vv == p1):
+                                          stage_field = k
+                                          stage_map = {0: p0, 1: p1}
+                                          break
+                          if stage_field is not None:
+                              break
+
+                  if stage_map == {0: 0, 1: 1}:
+                      stage_map.update({2: 2, 3: 3, 4: 4, 5: 5})
+                  elif stage_map == {0: 1, 1: 5}:
+                      stage_map.update({2: 2, 3: 3, 4: 4, 5: 6})
+                  elif stage_map == {0: "vs", 1: "ps"}:
+                      stage_map.update({2: "tcs", 3: "tes", 4: "gs", 5: "cs"})
+                  elif stage_map == {0: "vs", 1: "fs"}:
+                      stage_map.update({2: "tcs", 3: "tes", 4: "gs", 5: "cs"})
+                  elif stage_map == {0: "vert", 1: "frag"}:
+                      stage_map.update({2: "tesc", 3: "tese", 4: "geom", 5: "comp"})
+                  elif stage_map == {0: "vertex", 1: "fragment"}:
+                      stage_map.update({2: "tess_ctrl", 3: "tess_eval", 4: "geometry", 5: "compute"})
+                  elif stage_map == {0: "vertex", 1: "pixel"}:
+                      stage_map.update({2: "tess_ctrl", 3: "tess_eval", 4: "geometry", 5: "compute"})
+
+                  fm0 = dict(fields)
+                  field_specs = []
+                  for k in all_keys:
+                      if k == ctl_f:
+                          field_specs.append((k, "ctl", None))
+                      elif k == code_f:
+                          field_specs.append((k, "code", code_mode))
+                      elif k == stage_field:
+                          field_specs.append((k, "stage", stage_map))
+                      elif k in key_modes:
+                          field_specs.append((k, "key", key_modes[k]))
+                      elif k in label_info:
+                          field_specs.append((k, "label", label_info[k]))
+                      elif len_fields.get(k) == {"ctl_len"}:
+                          field_specs.append((k, "ctl_len", None))
+                      elif len_fields.get(k) == {"code_len"}:
+                          field_specs.append((k, "code_len", None))
+                      else:
+                          v0 = fm0[k]
+                          if isinstance(v0, (int, float, str, bool, bytes, type(None))):
+                              field_specs.append((k, "const", v0))
+                          else:
+                              field_specs.append((k, "const", None))
+
+                  return {
+                      "kind": kind,
+                      "cls_name": cls_name,
+                      "ret_mode": ret_mode,
+                      "fields": field_specs,
+                      "data_param": meta["data_param"],
+                      "off_param": meta["off_param"],
+                      "label_param": meta["label_param"],
+                      "out_param": meta["out_param"],
+                      "extra_ret": extra_ret,
+                  }
+
+              if "MIAO_SHDUMP!" not in ss_src:
+                  ss_mod = load_ss("miao_ss_probe")
+                  cand_names = []
+                  for preferred in ("glslc_shaders", "glslc_section"):
+                      if hasattr(ss_mod, preferred) and callable(getattr(ss_mod, preferred)):
+                          cand_names.append(preferred)
+                  for attr in sorted(dir(ss_mod)):
+                      if attr in cand_names or attr.startswith("_"):
+                          continue
+                      low_a = attr.lower()
+                      if "glslc" in low_a and not any(bad in low_a for bad in ("dir", "play", "capture", "check", "main", "cli", "files")):
+                          obj = getattr(ss_mod, attr)
+                          if callable(obj) and getattr(obj, "__module__", "") == ss_mod.__name__:
+                              cand_names.append(attr)
+
+                  probe_paths = [os.path.join(clean_dir, f) for f in real_glslc_files[:30]]
+                  discovered = {}
+                  for fn_name in cand_names:
+                      fn = getattr(ss_mod, fn_name)
+                      is_gen = inspect.isgeneratorfunction(fn)
+                      samples = []
+                      ret_mode = None
+                      extra_ret = None
+                      saved_meta = None
+                      for pp in probe_paths:
+                          raw = open(pp, "rb").read()
+                          plabel = "__miao_probe__.glslc"
+                          built = build_call(fn, raw, plabel)
+                          if built is None:
+                              break
+                          args, kwargs, out_list, meta = built
+                          saved_meta = meta
+                          try:
+                              ret = fn(*args, **kwargs)
+                              if is_gen:
+                                  ret = list(ret)
+                          except Exception:
+                              continue
+                          if out_list is not None and out_list:
+                              m0 = match_record(out_list[0])
+                              if m0:
+                                  ret_mode = "out_mut"
+                                  extra_ret = ret if isinstance(ret, (int, bool, type(None))) else None
+                                  for item in out_list:
+                                      mi = match_record(item)
+                                      if mi:
+                                          samples.append((item, *mi, plabel))
+                          elif isinstance(ret, list) and ret:
+                              m0 = match_record(ret[0])
+                              if m0:
+                                  ret_mode = "gen" if is_gen else "list"
+                                  for item in ret:
+                                      mi = match_record(item)
+                                      if mi:
+                                          samples.append((item, *mi, plabel))
+                          elif isinstance(ret, tuple) and len(ret) >= 2 and isinstance(ret[0], list) and ret[0]:
+                              m0 = match_record(ret[0][0])
+                              if m0:
+                                  ret_mode = "tuple_list"
+                                  extra_ret = [
+                                      "__total_len__" if (isinstance(x, int) and x == len(raw)) else (x if isinstance(x, (int, str, bool, type(None))) else None)
+                                      for x in ret[1:]
+                                  ]
+                                  for item in ret[0]:
+                                      mi = match_record(item)
+                                      if mi:
+                                          samples.append((item, *mi, plabel))
+                          else:
+                              m0 = match_record(ret)
+                              if m0:
+                                  ret_mode = "single"
+                                  samples.append((ret, *m0, plabel))
+                          if len(samples) >= 8:
+                              seen_st = set()
+                              for _, _, _, flds, cf, _, _ in samples:
+                                  cb = bytes(dict(flds)[cf])
+                                  if len(cb) >= 0x718:
+                                      seen_st.add(struct.unpack_from("<I", cb, 0x714)[0])
+                              if 0 in seen_st and 1 in seen_st:
+                                  break
+                      if samples and ret_mode and saved_meta:
+                          discovered[fn_name] = infer_spec_from_samples(samples, ret_mode, saved_meta, extra_ret)
+                          print(f"[SHDUMP INTROSPECT] {fn_name}: ret_mode={ret_mode}, kind={discovered[fn_name]['kind']}, fields={[(k, t) for k, t, _ in discovered[fn_name]['fields']]}")
+
+                  if discovered:
+                      tree = ast.parse(ss_src)
+                      lines = ss_src.splitlines(keepends=True)
+                      insertions = []
+                      for node in tree.body:
+                          if isinstance(node, ast.FunctionDef) and node.name in discovered:
+                              sp = discovered[node.name]
+                              body_idx = 0
+                              if (
+                                  node.body
+                                  and isinstance(node.body[0], ast.Expr)
+                                  and isinstance(node.body[0].value, ast.Constant)
+                                  and isinstance(node.body[0].value.value, str)
+                              ):
+                                  body_idx = 1
+                              first_stmt = node.body[body_idx] if body_idx < len(node.body) else node.body[-1]
+                              line_no = first_stmt.lineno - 1
+                              indent_str = re.match(r"^[ \t]*", lines[line_no]).group(0)
+                              d_expr = sp["data_param"]
+                              off_expr = sp["off_param"] if sp["off_param"] else "0"
+                              lbl_expr = sp["label_param"] if sp["label_param"] else "''"
+                              rm = sp["ret_mode"]
+                              guard_lines = [
+                                  f"{indent_str}_miao_r = _miao_shdump_try({d_expr}, {off_expr}, {lbl_expr}, {sp!r})\n",
+                                  f"{indent_str}if _miao_r is not None:\n",
+                              ]
+                              if rm == "list":
+                                  guard_lines.append(f"{indent_str}    return [_miao_r[0]]\n")
+                              elif rm == "gen":
+                                  guard_lines.append(f"{indent_str}    yield _miao_r[0]\n")
+                                  guard_lines.append(f"{indent_str}    return\n")
+                              elif rm == "single":
+                                  guard_lines.append(f"{indent_str}    return _miao_r[0]\n")
+                              elif rm == "out_mut":
+                                  guard_lines.append(f"{indent_str}    {sp['out_param']}.append(_miao_r[0])\n")
+                                  guard_lines.append(f"{indent_str}    return {sp['extra_ret']!r}\n")
+                              elif rm == "tuple_list":
+                                  guard_lines.append(f"{indent_str}    return ([_miao_r[0]], *_miao_r[1])\n")
+                              insertions.append((line_no, "".join(guard_lines)))
+
+                      for line_no, snippet in sorted(insertions, key=lambda x: x[0], reverse=True):
+                          lines.insert(line_no, snippet)
+
+                      helper_code = r"""
+
+          # --- MIAO SHDUMP HELPER ---
+          def _miao_shdump_try(_d, _off, _lbl, _spec):
+              import hashlib as _hl, struct as _st
+              if not isinstance(_d, (bytes, bytearray, memoryview)):
+                  return None
+              _o = int(_off) if isinstance(_off, int) else 0
+              if _o < 0 or len(_d) < _o + 28:
+                  return None
+              if bytes(_d[_o:_o + 16]) != b"\x91\x68\x86\x19MIAO_SHDUMP!":
+                  return None
+              _clen, _klen, _stg = _st.unpack_from("<III", _d, _o + 16)
+              _end = _o + 28 + _clen + _klen
+              if _end > len(_d):
+                  return None
+              _ctl = bytes(_d[_o + 28:_o + 28 + _clen])
+              _code_raw = bytes(_d[_o + 28 + _clen:_end])
+              _code_eff = _code_raw
+              for _fk0, _ft0, _fa0 in _spec["fields"]:
+                  if _ft0 == "code" and _fa0 == "strip_sph_off" and len(_ctl) >= 0x70c:
+                      _soff0 = _st.unpack_from("<I", _ctl, 0x708)[0]
+                      _code_eff = _code_raw[_soff0:] if _soff0 < len(_code_raw) else _code_raw
+              _vals = []
+              _dvals = {}
+              for _fk, _ft, _fa in _spec["fields"]:
+                  if _ft == "ctl":
+                      _v = _ctl
+                  elif _ft == "code":
+                      if _fa == "strip_sph_off" and len(_ctl) >= 0x70c:
+                          _soff = _st.unpack_from("<I", _ctl, 0x708)[0]
+                          _v = _code_raw[_soff:] if _soff < len(_code_raw) else _code_raw
+                      else:
+                          _v = _code_raw
+                  elif _ft == "stage":
+                      _v = _fa.get(_stg, _fa.get(0, _stg)) if isinstance(_fa, dict) else _stg
+                  elif _ft == "key":
+                      if _fa == "sha256_ctl_code_hex16":
+                          _v = _hl.sha256(_ctl[:0x880] + _code_eff).hexdigest()[:16]
+                      elif _fa == "sha256_ctl_code_hex64":
+                          _v = _hl.sha256(_ctl[:0x880] + _code_eff).hexdigest()
+                      elif _fa == "sha256_ctl_code_bytes8":
+                          _v = _hl.sha256(_ctl[:0x880] + _code_eff).digest()[:8]
+                      elif _fa == "sha256_code_hex16":
+                          _v = _hl.sha256(_code_eff).hexdigest()[:16]
+                      else:
+                          _v = _hl.sha256(_ctl[:0x880] + _code_eff).hexdigest()[:16]
+                  elif _ft == "label":
+                      _pre, _suf = _fa
+                      _v = f"{_pre}{_lbl}{_suf}"
+                  elif _ft == "ctl_len":
+                      _v = len(_ctl)
+                  elif _ft == "code_len":
+                      _v = len(_code_raw)
+                  else:
+                      _v = _fa
+                  _vals.append(_v)
+                  _dvals[_fk] = _v
+              _kind = _spec["kind"]
+              if _kind == "dict":
+                  _rec = _dvals
+              elif _kind == "tuple":
+                  _rec = tuple(_vals)
+              elif _kind == "list":
+                  _rec = list(_vals)
+              elif _kind == "namedtuple":
+                  _cls = globals().get(_spec["cls_name"])
+                  _rec = _cls(*_vals) if _cls else tuple(_vals)
+              elif _kind == "obj":
+                  _cls = globals().get(_spec["cls_name"])
+                  _rec = _cls(**_dvals) if _cls else _dvals
+              else:
+                  _rec = tuple(_vals)
+              _ext = []
+              if _spec.get("ret_mode") == "tuple_list" and isinstance(_spec.get("extra_ret"), list):
+                  for _ex in _spec["extra_ret"]:
+                      _ext.append(_end if _ex == "__total_len__" else _ex)
+              return (_rec, _ext)
+          """
+                      helper_code = "\n\n" + helper_code.strip("\n") + "\n"
+                      patched_src = "".join(lines) + helper_code
+                      ast.parse(patched_src)
+                      open(ss_path, "w", encoding="utf-8").write(patched_src)
+                      print(f"[SHDUMP PATCH] Đã vá shader_split.py ({', '.join(sorted(discovered))}).")
+
+                      # Tự kiểm chứng toàn bộ shdump_*.glslc qua bản shader_split.py vừa vá
+                      ss_ver = load_ss("miao_ss_verify")
+                      for fn_name in sorted(discovered):
+                          vfn = getattr(ss_ver, fn_name)
+                          is_gen = inspect.isgeneratorfunction(vfn)
+                          ok_n = 0
+                          for key, _, out_name, exp_ctl, exp_code in valid_shdump:
+                              raw = open(os.path.join(clean_dir, out_name), "rb").read()
+                              args, kwargs, out_list, _ = build_call(vfn, raw, out_name)
+                              ret = vfn(*args, **kwargs)
+                              if is_gen:
+                                  ret = list(ret)
+                              recs = out_list if out_list is not None else (ret[0] if isinstance(ret, tuple) and ret and isinstance(ret[0], list) else (ret if isinstance(ret, list) else [ret]))
+                              if recs and match_record(recs[0]):
+                                  _, _, flds, cf, kf = match_record(recs[0])
+                                  fm = dict(flds)
+                                  got_ctl = bytes(fm[cf])
+                                  got_code = bytes(fm[kf])
+                                  if got_ctl == exp_ctl and (got_code == exp_code or exp_code.endswith(got_code)):
+                                      ok_n += 1
+                          print(f"[SHDUMP VERIFY] {fn_name}: {ok_n}/{len(valid_shdump)} shdump_*.glslc đạt khớp byte 100%.")
+                          if ok_n != len(valid_shdump):
+                              print(f"[SHDUMP WARN] {fn_name} chỉ đạt {ok_n}/{len(valid_shdump)}!")
+                  else:
+                      print(f"[SHDUMP WARN] Không nội soi được hàm glslc nào trong shader_split.py (candidates={cand_names}, real_glslc={len(probe_paths)}).")
+                      for idx, ln in enumerate(ss_src.splitlines(), 1):
+                          if any(tok in ln for tok in ("def glslc", "glslc_play", "glslc_capture", "0x19866891")):
+                              print(f"  [shader_split.py:{idx}] {ln.strip()}")
           PY
+
+          if [ -f "$ROOT/src/dm/gfx/tools/dmsh_chain.py" ]; then
+            (cd "$ROOT/src" && python3 dm/gfx/tools/dmsh_chain.py --update-lock) || true
+          fi
 
           GLSLC_PLAY_ARGS=()
           GLSLC_COUNT="$(find "$ROOT/glslc_clean" -maxdepth 1 -type f -iname "*.glslc" ! -name "._*" 2>/dev/null | wc -l | tr -d ' ')"
@@ -843,9 +1406,9 @@ jobs:
             EXTRA_ENV+=("MIAO_GLSLC_DIR=$ROOT/glslc_clean" "DM_GLSLC_CAPTURE=$ROOT/glslc_clean")
             if echo "$HELP_OUT" | grep -q -- "--glslc-play"; then
               GLSLC_PLAY_ARGS=(--glslc-play "$ROOT/glslc_clean")
-              echo "[GLSLC] Kích hoạt đủ 3 đường nạp: --glslc-play + DM_GLSLC_CAPTURE + capture_glslc ($GLSLC_COUNT file .glslc)."
+              echo "[GLSLC] Kích hoạt đủ 3 đường nạp: --glslc-play + DM_GLSLC_CAPTURE + capture_glslc ($GLSLC_COUNT file .glslc gồm cả shdump)."
             else
-              echo "[GLSLC] Kích hoạt nạp qua DM_GLSLC_CAPTURE + capture_glslc ($GLSLC_COUNT file .glslc)."
+              echo "[GLSLC] Kích hoạt nạp qua DM_GLSLC_CAPTURE + capture_glslc ($GLSLC_COUNT file .glslc gồm cả shdump)."
             fi
           fi
 
@@ -1029,14 +1592,16 @@ jobs:
             run_nx_build
           fi
 
-          # Kiểm chứng số lượng shader thực tế đã đóng gói vào IPA (đối chiếu GLSLC runtime)
+          # Kiểm chứng số lượng shader thực tế đã đóng gói vào IPA (đối chiếu GLSLC runtime & shdump)
           python3 - <<'PY'
-          import os, zipfile
+          import glob, os, re, zipfile
 
           root = os.environ["ROOT"]
           ipa_path = os.path.join(root, "out_ipa", os.environ["IPA_NAME"])
           clean_dir = os.path.join(root, "glslc_clean")
+          keys_file = os.path.join(root, "shdump_keys.txt")
           n_glslc = len([f for f in os.listdir(clean_dir) if f.lower().endswith(".glslc") and not f.startswith("._")]) if os.path.isdir(clean_dir) else 0
+          shdump_keys = [k.strip().lower() for k in open(keys_file, encoding="utf-8").read().splitlines() if k.strip()] if os.path.isfile(keys_file) else []
           if os.path.isfile(ipa_path):
               try:
                   with zipfile.ZipFile(ipa_path, "r") as zf:
@@ -1044,12 +1609,31 @@ jobs:
                       if sm:
                           lines = zf.read(sm).decode("utf-8", errors="replace").splitlines()
                           rows = [ln for ln in lines if ln.strip() and not ln.startswith("#") and not ln.startswith(("package\t", "key\t", "shader\t"))]
-                          glslc_rows = sum(1 for ln in rows if "glslc" in ln.lower() or "runtime" in ln.lower())
-                          print(f"[GLSLC CHECK] IPA shader_map.tsv: {len(rows)} shader entries (dòng glslc/runtime: {glslc_rows}; đã nạp từ repo: {n_glslc} file .glslc)")
+                          glslc_rows = sum(1 for ln in rows if "glslc" in ln.lower() or "runtime" in ln.lower() or "shdump" in ln.lower())
+                          print(f"[GLSLC CHECK] IPA shader_map.tsv: {len(rows)} shader entries (dòng glslc/runtime/shdump: {glslc_rows}; tổng file nạp từ repo: {n_glslc} .glslc)")
+                          if shdump_keys:
+                              ipa_keys = set()
+                              for ln in rows:
+                                  ipa_keys.update(re.findall(r"\b[0-9a-f]{16}\b", ln.lower()))
+                              hits = [k for k in shdump_keys if k in ipa_keys]
+                              miss = [k for k in shdump_keys if k not in ipa_keys]
+                              print(f"[SHDUMP CHECK] Khớp trong IPA shader_map.tsv: {len(hits)}/{len(shdump_keys)} shdump keys.")
+                              if miss:
+                                  print(f"[SHDUMP CHECK] Còn thiếu ({len(miss)}): {', '.join(miss[:12])}")
                       else:
-                          print(f"[GLSLC CHECK] Không thấy dm/shader_map.tsv trong IPA (đã nạp từ repo: {n_glslc} file .glslc)")
+                          print(f"[GLSLC CHECK] Không thấy dm/shader_map.tsv trong IPA (tổng file nạp từ repo: {n_glslc} .glslc)")
               except Exception as e:
                   print(f"[GLSLC CHECK] Lỗi kiểm tra IPA: {e}")
+
+          # In nhanh vài dòng cuối của shader_split.log (nếu có) trước khi dọn thư mục tạm
+          for logp in sorted(glob.glob(os.path.join(root, "game_files", "*_build", "*shader*split*.log")) + glob.glob(os.path.join(root, "game_files", "*_build", "dm", "*shader*.log")))[:2]:
+              try:
+                  tail = open(logp, encoding="utf-8", errors="replace").read().splitlines()[-12:]
+                  print(f"[SHADER LOG] {os.path.basename(logp)} (tail {len(tail)} dòng):")
+                  for ln in tail:
+                      print("  " + ln)
+              except Exception:
+                  pass
           PY
 
           if [ "$PACK_MODE" = "separate_both" ]; then
@@ -1058,7 +1642,7 @@ jobs:
           fi
 
           # Giải phóng toàn bộ thư mục tạm & DerivedData trước khi giải nén/nén lại IPA gắn credit
-          rm -rf "$ROOT/game_files" "$ROOT/vh_raw" "$ROOT/vh_stage" "$ROOT/glslc_clean" ~/Library/Developer/Xcode/DerivedData
+          rm -rf "$ROOT/game_files" "$ROOT/vh_raw" "$ROOT/vh_stage" "$ROOT/glslc_clean" "$ROOT/shdump_clean" "$ROOT/shdump_keys.txt" ~/Library/Developer/Xcode/DerivedData
           df -h /
 
           mkdir -p "$ROOT/tmp_ipa"
