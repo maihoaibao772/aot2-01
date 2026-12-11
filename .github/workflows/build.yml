@@ -368,7 +368,21 @@ jobs:
           if "miao_skip_glslc_capture" not in code:
               new_code, n1 = re.subn(
                   r"^(def\s+capture_glslc\s*\([^)]*\)\s*:\s*\n)",
-                  r'\1    print("[MIAO] miao_skip_glslc_capture: Bỏ qua GLSLC capture trên máy ảo CI, tiếp tục với shader offline.")\n    return None\n',
+                  (
+                      r'\1    import os as _os, shutil as _shutil, pathlib as _pathlib\n'
+                      r'    _miao_src = _os.environ.get("MIAO_GLSLC_DIR", "")\n'
+                      r'    if _miao_src and _os.path.isdir(_miao_src) and isinstance(dirs, dict):\n'
+                      r'        _miao_files = sorted(f for f in _os.listdir(_miao_src) if f.lower().endswith(".glslc") and not f.startswith("._"))\n'
+                      r'        for _d in dirs.values():\n'
+                      r'            _dst = _pathlib.Path(_d) / "glslc_capture"\n'
+                      r'            _dst.mkdir(parents=True, exist_ok=True)\n'
+                      r'            for _fn in _miao_files:\n'
+                      r'                _shutil.copy2(_os.path.join(_miao_src, _fn), _dst / _fn)\n'
+                      r'        print(f"[MIAO] miao_skip_glslc_capture: Đã nạp {len(_miao_files)} file .glslc từ glslc_play vào glslc_capture.")\n'
+                      r'    else:\n'
+                      r'        print("[MIAO] miao_skip_glslc_capture: Bỏ qua GLSLC capture trên máy ảo CI, tiếp tục với shader offline.")\n'
+                      r'    return None\n'
+                  ),
                   code,
                   count=1,
                   flags=re.M,
@@ -736,12 +750,36 @@ jobs:
           ROMFS_ARGS="--romfs separate"
           if [ "$PACK_MODE" = "bundle" ]; then ROMFS_ARGS=""; fi
 
+          # Tự động nạp các file .glslc hứng sẵn trên iOS từ thư mục glslc_play/ trong repo (hỗ trợ cả file rời hoặc file nén .zip/.7z/.rar)
+          GLSLC_ENV=""
+          if [ -d "$ROOT/glslc_play" ]; then
+            rm -rf "$ROOT/glslc_clean" "$ROOT/glslc_tmp"
+            mkdir -p "$ROOT/glslc_clean" "$ROOT/glslc_tmp"
+            while IFS= read -r -d '' arc; do
+              lower="$(echo "$arc" | tr '[:upper:]' '[:lower:]')"
+              if [[ "$lower" == *.rar ]] && command -v unar >/dev/null 2>&1; then
+                unar -f -q -o "$ROOT/glslc_tmp" "$arc" || true
+              else
+                7z x -y "$arc" -o"$ROOT/glslc_tmp" >/dev/null || unar -f -q -o "$ROOT/glslc_tmp" "$arc" || true
+              fi
+            done < <(find "$ROOT/glslc_play" -maxdepth 3 -type f \( -iname "*.zip" -o -iname "*.rar" -o -iname "*.7z" \) ! -name "._*" -print0)
+            while IFS= read -r -d '' gf; do
+              cp -f "$gf" "$ROOT/glslc_clean/$(basename "$gf")"
+            done < <(find "$ROOT/glslc_play" "$ROOT/glslc_tmp" -type f -iname "*.glslc" ! -name "._*" -print0)
+            rm -rf "$ROOT/glslc_tmp"
+            GLSLC_COUNT="$(find "$ROOT/glslc_clean" -maxdepth 1 -type f -iname "*.glslc" ! -name "._*" | wc -l | tr -d ' ')"
+            if [ "$GLSLC_COUNT" -gt 0 ]; then
+              GLSLC_ENV="MIAO_GLSLC_DIR=$ROOT/glslc_clean"
+              echo "[GLSLC] Tìm thấy $GLSLC_COUNT file .glslc hợp lệ trong glslc_play/ -> sẽ nạp thẳng vào bước tách shader."
+            fi
+          fi
+
           HELP_OUT="$(cd "$ROOT/src" && python3 scripts/build_ipa_from_nsp.py --help 2>&1 || true)"
           KEEP_EXT_ARG=""; echo "$HELP_OUT" | grep -q -- "--keep-extracted" && KEEP_EXT_ARG="--keep-extracted"
 
           python3 /tmp/miao_live.py "build" "Biên dịch & Đóng gói IPA" 75 "" "" "Đang dịch shader & tạo file .ipa..." || true
           run_nx_build() {
-            (cd "$ROOT/src" && env $ENT_ENV python3 scripts/build_ipa_from_nsp.py "$ROOT/game_files" \
+            (cd "$ROOT/src" && env $ENT_ENV $GLSLC_ENV python3 scripts/build_ipa_from_nsp.py "$ROOT/game_files" \
               -k "$PROD_KEYS" --allow-other-metal $KEEP_EXT_ARG $ROMFS_ARGS -o "$ROOT/out_ipa/$IPA_NAME")
           }
 
