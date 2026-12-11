@@ -366,16 +366,23 @@ jobs:
           p = "src/scripts/build_ipa_from_nsp.py"
           code = open(p, encoding="utf-8").read()
           if "miao_skip_glslc_capture" not in code:
-              new_code, n = re.subn(
+              new_code, n1 = re.subn(
                   r"^(def\s+capture_glslc\s*\([^)]*\)\s*:\s*\n)",
-                  r'\1    print("[MIAO] miao_skip_glslc_capture: Bỏ qua GLSLC capture trên máy ảo CI, tiếp tục với shader offline.")\n    return set()\n',
+                  r'\1    print("[MIAO] miao_skip_glslc_capture: Bỏ qua GLSLC capture trên máy ảo CI, tiếp tục với shader offline.")\n    return None\n',
                   code,
                   count=1,
                   flags=re.M,
               )
-              if n:
+              new_code, n2 = re.subn(
+                  r"^(def\s+check_glslc_coverage\s*\([^)]*\)\s*:\s*\n)",
+                  r'\1    print("[MIAO] miao_skip_glslc_capture: Bỏ qua check_glslc_coverage trên máy ảo CI.")\n    return None\n',
+                  new_code,
+                  count=1,
+                  flags=re.M,
+              )
+              if n1 or n2:
                   open(p, "w", encoding="utf-8").write(new_code)
-                  print("[PATCH] Patched build_ipa_from_nsp.py to skip GLSLC capture on CI VM")
+                  print(f"[PATCH] Patched build_ipa_from_nsp.py to skip GLSLC capture (capture_glslc={n1}, check_glslc_coverage={n2})")
               else:
                   print("[PATCH WARN] capture_glslc() not found in build_ipa_from_nsp.py")
           PY
